@@ -6,6 +6,7 @@ const path = require('path');
 const fs = require('fs');
 const XLSX = require('xlsx');
 const QRCode = require('qrcode');
+const puppeteer = require('puppeteer');
 const { Client, LocalAuth, MessageMedia } = require('whatsapp-web.js');
 
 const app = express();
@@ -16,9 +17,70 @@ const PORT = process.env.PORT || 3000;
 const UPLOAD_DIR = path.join(__dirname, '../uploads');
 const MAX_MENSAJES = 50;
 const INTERVALO_MS = 60 * 1000;
+const MAX_SESSIONS = 8;
+const PROTOCOL_TIMEOUT = 120000; // 2 minutos
 
 if (!fs.existsSync(UPLOAD_DIR)) fs.mkdirSync(UPLOAD_DIR, { recursive: true });
 
+// ─── Shared browser ───────────────────────────────────────────────────────────
+let sharedBrowser = null;
+let browserLaunching = false;
+
+async function getSharedBrowser() {
+  // Si hay un lanzamiento en curso, esperar hasta que termine
+  if (browserLaunching) {
+    await new Promise(resolve => setTimeout(resolve, 5000));
+    return getSharedBrowser();
+  }
+
+  // Si el browser existe y está conectado, devolverlo
+  if (sharedBrowser) {
+    try {
+      if (sharedBrowser.isConnected()) return sharedBrowser;
+    } catch (_) {}
+    // No está conectado — limpiar
+    sharedBrowser = null;
+  }
+
+  browserLaunching = true;
+  console.log('Launching shared browser...');
+
+  try {
+    sharedBrowser = await puppeteer.launch({
+      headless: true,
+      protocolTimeout: PROTOCOL_TIMEOUT,
+      args: [
+        '--no-sandbox',
+        '--disable-setuid-sandbox',
+        '--disable-dev-shm-usage',
+        '--disable-gpu',
+        '--no-first-run',
+        '--no-zygote',
+        '--single-process',
+        '--disable-extensions',
+        '--disable-background-networking',
+        '--disable-default-apps',
+        '--js-flags=--max-old-space-size=512',
+      ]
+    });
+
+    sharedBrowser.on('disconnected', () => {
+      console.warn('Shared browser disconnected — will relaunch on next request');
+      sharedBrowser = null;
+    });
+
+    console.log('Shared browser launched OK');
+    return sharedBrowser;
+  } catch (err) {
+    console.error('Browser launch failed:', err.message);
+    sharedBrowser = null;
+    throw err;
+  } finally {
+    browserLaunching = false;
+  }
+}
+
+// ─── Multer ───────────────────────────────────────────────────────────────────
 const storage = multer.diskStorage({
   destination: (req, file, cb) => cb(null, UPLOAD_DIR),
   filename: (req, file, cb) => {
@@ -32,6 +94,17 @@ const sessions = {};
 
 app.use(express.static(path.join(__dirname, '../public')));
 
+// ─── Health check ─────────────────────────────────────────────────────────────
+app.get('/health', (req, res) => {
+  const browserOk = sharedBrowser && sharedBrowser.isConnected();
+  res.json({
+    status: 'ok',
+    browser: browserOk ? 'connected' : 'disconnected',
+    sessions: Object.keys(sessions).length,
+  });
+});
+
+// ─── Parse Excel ─────────────────────────────────────────────────────────────
 function parseExcel(filePath) {
   const wb = XLSX.readFile(filePath);
   const ws = wb.Sheets[wb.SheetNames[0]];
@@ -46,31 +119,15 @@ function parseExcel(filePath) {
   return contacts;
 }
 
-function buildClient(socketId) {
-  // Use puppeteer's own bundled Chromium — most compatible option new
-  return new Client({
-    authStrategy: new LocalAuth({ clientId: `session-${socketId}` }),
-    puppeteer: {
-      headless: true,
-      args: [
-        '--no-sandbox',
-        '--disable-setuid-sandbox',
-        '--disable-dev-shm-usage',
-        '--disable-gpu',
-        '--no-first-run',
-        '--no-zygote',
-        '--disable-extensions',
-        '--disable-background-networking',
-        '--disable-default-apps',
-      ]
-    },
-    restartOnAuthFail: true,
-    takeoverOnConflict: true,
-    takeoverTimeoutMs: 10000,
-  });
-}
-
+// ─── Socket.io ────────────────────────────────────────────────────────────────
 io.on('connection', (socket) => {
+  const activeCount = Object.keys(sessions).length;
+  if (activeCount >= MAX_SESSIONS) {
+    socket.emit('error', { msg: 'Capacidad máxima alcanzada (8 sesiones). Intenta más tarde.' });
+    socket.disconnect();
+    return;
+  }
+
   console.log(`Cliente conectado: ${socket.id}`);
   sessions[socket.id] = { client: null, sending: false, count: 0, ready: false };
 
@@ -78,44 +135,73 @@ io.on('connection', (socket) => {
     const s = sessions[socket.id];
     if (s && s.client) { try { s.client.destroy(); } catch (_) {} }
     delete sessions[socket.id];
+    console.log(`Cliente desconectado: ${socket.id}`);
   });
 
   socket.on('init-whatsapp', async () => {
     const s = sessions[socket.id];
-    if (s.client) { try { await s.client.destroy(); } catch (_) {} s.client = null; s.ready = false; }
 
-    const client = buildClient(socket.id);
-    s.client = client;
-
-    client.on('qr', async (qr) => {
-      try {
-        const qrImage = await QRCode.toDataURL(qr);
-        socket.emit('qr', { qrImage });
-      } catch (e) { console.error('QR error:', e.message); }
-    });
-
-    client.on('ready', () => {
-      console.log(`WhatsApp listo: ${socket.id}`);
-      s.ready = true;
-      socket.emit('whatsapp-ready');
-    });
-
-    client.on('auth_failure', () => {
+    // Destruir cliente anterior si existe
+    if (s.client) {
+      try { await s.client.destroy(); } catch (_) {}
+      s.client = null;
       s.ready = false;
-      socket.emit('error', { msg: 'Error de autenticación. Recarga la página.' });
-    });
+    }
 
-    client.on('disconnected', (reason) => {
-      console.log(`Desconectado (${socket.id}):`, reason);
-      s.ready = false;
-      socket.emit('whatsapp-disconnected');
-    });
+    socket.emit('wa-status', { msg: 'Iniciando navegador...' });
 
     try {
+      const browser = await getSharedBrowser();
+      const wsEndpoint = browser.wsEndpoint();
+
+      socket.emit('wa-status', { msg: 'Conectando a WhatsApp...' });
+
+      const client = new Client({
+        authStrategy: new LocalAuth({ clientId: `session-${socket.id}` }),
+        puppeteer: {
+          browserWSEndpoint: wsEndpoint,
+          protocolTimeout: PROTOCOL_TIMEOUT,
+        },
+        restartOnAuthFail: true,
+        takeoverOnConflict: true,
+        takeoverTimeoutMs: 10000,
+      });
+
+      s.client = client;
+
+      client.on('qr', async (qr) => {
+        try {
+          const qrImage = await QRCode.toDataURL(qr);
+          socket.emit('qr', { qrImage });
+        } catch (e) { console.error('QR error:', e.message); }
+      });
+
+      client.on('ready', () => {
+        console.log(`WhatsApp listo: ${socket.id}`);
+        s.ready = true;
+        socket.emit('whatsapp-ready');
+      });
+
+      client.on('auth_failure', () => {
+        s.ready = false;
+        socket.emit('error', { msg: 'Error de autenticación. Recarga la página.' });
+      });
+
+      client.on('disconnected', (reason) => {
+        console.log(`Desconectado (${socket.id}):`, reason);
+        s.ready = false;
+        socket.emit('whatsapp-disconnected');
+      });
+
       await client.initialize();
+
     } catch (err) {
       console.error('Initialize error:', err.message);
-      socket.emit('error', { msg: 'Error al iniciar WhatsApp: ' + err.message });
+      // Si el error es de browser caído, limpiar para forzar relanzamiento
+      if (err.message.includes('Target closed') || err.message.includes('connect')) {
+        sharedBrowser = null;
+      }
+      socket.emit('error', { msg: 'Error al iniciar WhatsApp. Intenta de nuevo en unos segundos.' });
     }
   });
 
@@ -184,6 +270,7 @@ io.on('connection', (socket) => {
   });
 });
 
+// ─── Upload ───────────────────────────────────────────────────────────────────
 app.post('/upload', upload.fields([
   { name: 'excel', maxCount: 1 },
   { name: 'imagen', maxCount: 1 }
@@ -194,15 +281,22 @@ app.post('/upload', upload.fields([
   res.json(result);
 });
 
+// ─── Error handler global ─────────────────────────────────────────────────────
 process.on('unhandledRejection', (reason) => {
   const msg = reason && reason.message ? reason.message : String(reason);
-  if (msg.includes('detached') || msg.includes('Execution context') || msg.includes('Target closed') || msg.includes('Frame') || msg.includes('null')) {
-    console.warn('Error de Puppeteer capturado:', msg);
+  if (
+    msg.includes('detached') || msg.includes('Execution context') ||
+    msg.includes('Target closed') || msg.includes('Frame') || msg.includes('null')
+  ) {
+    console.warn('Puppeteer error capturado globalmente:', msg);
   } else {
     console.error('Unhandled rejection:', msg);
   }
 });
 
 function sleep(ms) { return new Promise(resolve => setTimeout(resolve, ms)); }
+
+// Pre-lanzar browser al arrancar
+getSharedBrowser().catch(err => console.error('Pre-launch failed:', err.message));
 
 server.listen(PORT, () => console.log(`✅ Plataforma corriendo en http://localhost:${PORT}`));
