@@ -104,6 +104,37 @@ app.get('/health', (req, res) => {
   });
 });
 
+// Limpia las sesiones guardadas de WhatsApp en disco
+app.get('/clear-sessions', (req, res) => {
+  const authDir = path.join(__dirname, '../../.wwebjs_auth');
+  const cacheDir = path.join(__dirname, '../../.wwebjs_cache');
+
+  let cleared = [];
+
+  // Destruir todos los clientes activos
+  for (const [id, s] of Object.entries(sessions)) {
+    if (s.client) { try { s.client.destroy(); } catch (_) {} }
+    s.client = null;
+    s.ready = false;
+  }
+
+  // Borrar carpetas de sesión guardadas
+  [authDir, cacheDir].forEach(dir => {
+    if (fs.existsSync(dir)) {
+      fs.rmSync(dir, { recursive: true, force: true });
+      cleared.push(dir);
+    }
+  });
+
+  // Reiniciar browser
+  if (sharedBrowser) {
+    try { sharedBrowser.close(); } catch (_) {}
+    sharedBrowser = null;
+  }
+
+  res.json({ status: 'cleared', dirs: cleared });
+});
+
 // ─── Parse Excel ─────────────────────────────────────────────────────────────
 function parseExcel(filePath) {
   const wb = XLSX.readFile(filePath);
