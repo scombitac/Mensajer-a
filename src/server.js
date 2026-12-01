@@ -264,15 +264,17 @@ io.on('connection', (socket) => {
 
       for (const num of contacto.nums) {
         if (!s.sending) break;
-        const chatId = `57${num}@c.us`;
-
         try {
-          const registrado = await s.client.isRegisteredUser(chatId);
-          if (!registrado) {
+          // getNumberId devuelve el ID real que WhatsApp tiene para el número (o null si no existe).
+          // Es más robusto que armar "57XXXXXXXXXX@c.us" a mano.
+          const numberId = await s.client.getNumberId(`57${num}`);
+          if (!numberId) {
             socket.emit('msg-status', { i: i + 1, total: limited.length, numero: num, status: 'no_registrado' });
           } else {
-            if (media) await s.client.sendMessage(chatId, media, { caption: mensaje });
-            else await s.client.sendMessage(chatId, mensaje);
+            const chatId = numberId._serialized;
+            const opts = { sendSeen: false };
+            if (media) await s.client.sendMessage(chatId, media, { ...opts, caption: mensaje });
+            else await s.client.sendMessage(chatId, mensaje, opts);
             s.count++;
             socket.emit('msg-status', { i: i + 1, total: limited.length, numero: num, status: 'enviado' });
           }
